@@ -14,6 +14,8 @@
 //   o_j      = bf16(bf16(y_j * c_j) + bf16(-y_{j+64} * s_j))
 //   o_{j+64} = bf16(bf16(y_{j+64} * c_j) + bf16(y_j * s_j))
 //
+// gen_fp32.v1 instead retains FP32 normalized, weighted and rotated values
+// for every row (both routes), uses the same BF16 tables, and casts at store.
 // Every FP32 operation uses an explicit round-to-nearest intrinsic, so nvcc
 // cannot contract it into an FMA. Each warp owns a row: lane l holds elements
 // 2l, 2l + 1, 64 + 2l and 65 + 2l, and the lane partials are combined with the
@@ -95,20 +97,30 @@ __device__ __forceinline__ float row_rstd(const RowValues& x, float eps) {
   return __frsqrt_rn(__fadd_rn(__fmul_rn(ss, kInvHeadDim), eps));
 }
 
+template <bool Gen>
+__device__ __forceinline__ float profile_round(float x) {
+  if constexpr (Gen) return x;
+  return bf16_round(x);
+}
+
+template <bool Gen>
 __device__ __forceinline__ RowValues normalized(const RowValues& x, float rstd) {
-  return {bf16_round(__fmul_rn(x.lo0, rstd)), bf16_round(__fmul_rn(x.lo1, rstd)),
-          bf16_round(__fmul_rn(x.hi0, rstd)), bf16_round(__fmul_rn(x.hi1, rstd))};
+  return {profile_round<Gen>(__fmul_rn(x.lo0, rstd)), profile_round<Gen>(__fmul_rn(x.lo1, rstd)),
+          profile_round<Gen>(__fmul_rn(x.hi0, rstd)), profile_round<Gen>(__fmul_rn(x.hi1, rstd))};
 }
 
+template <bool Gen>
 __device__ __forceinline__ float rope_low(float low, float high, float c, float s) {
-  return __fadd_rn(bf16_round(__fmul_rn(low, c)), bf16_round(__fmul_rn(-high, s)));
+  return __fadd_rn(profile_round<Gen>(__fmul_rn(low, c)), profile_round<Gen>(__fmul_rn(-high, s)));
 }
 
+template <bool Gen>
 __device__ __forceinline__ float rope_high(float low, float high, float c, float s) {
-  return __fadd_rn(bf16_round(__fmul_rn(high, c)), bf16_round(__fmul_rn(low, s)));
+  return __fadd_rn(profile_round<Gen>(__fmul_rn(high, c)), profile_round<Gen>(__fmul_rn(low, s)));
 }
 
 // grid.x covers T * (Hq + Hk) rows, kRowsPerBlock warps per block.
+template <bool Gen>
 __global__ void mot_qk_norm_rope_fwd_kernel(
     const __nv_bfloat16* __restrict__ query,     // [T, Hq, 128]
     const __nv_bfloat16* __restrict__ key,       // [T, Hk, 128]
@@ -140,9 +152,9 @@ __global__ void mot_qk_norm_rope_fwd_kernel(
 
   const RowValues x = load_row(input, lane);
   const RowValues w = load_row(weight, lane);
-  const RowValues n = normalized(x, row_rstd(x, eps));
-  const RowValues y = {bf16_round(__fmul_rn(w.lo0, n.lo0)), bf16_round(__fmul_rn(w.lo1, n.lo1)),
-                       bf16_round(__fmul_rn(w.hi0, n.hi0)), bf16_round(__fmul_rn(w.hi1, n.hi1))};
+  const RowValues n = normalized<Gen>(x, row_rstd(x, eps));
+  const RowValues y = {profile_round<Gen>(__fmul_rn(w.lo0, n.lo0)), profile_round<Gen>(__fmul_rn(w.lo1, n.lo1)),
+                       profile_round<Gen>(__fmul_rn(w.hi0, n.hi0)), profile_round<Gen>(__fmul_rn(w.hi1, n.hi1))};
 
   const __nv_bfloat162 c2 = reinterpret_cast<const __nv_bfloat162*>(cos_table + token * kHalf)[lane];
   const __nv_bfloat162 s2 = reinterpret_cast<const __nv_bfloat162*>(sin_table + token * kHalf)[lane];
@@ -150,12 +162,13 @@ __global__ void mot_qk_norm_rope_fwd_kernel(
   const float s0 = __low2float(s2), s1 = __high2float(s2);
 
   store_row(output, lane,
-            {rope_low(y.lo0, y.hi0, c0, s0), rope_low(y.lo1, y.hi1, c1, s1),
-             rope_high(y.lo0, y.hi0, c0, s0), rope_high(y.lo1, y.hi1, c1, s1)});
+            {rope_low<Gen>(y.lo0, y.hi0, c0, s0), rope_low<Gen>(y.lo1, y.hi1, c1, s1),
+             rope_high<Gen>(y.lo0, y.hi0, c0, s0), rope_high<Gen>(y.lo1, y.hi1, c1, s1)});
 }
 
 // One block per token, kRowsPerBlock warps. Writes dx for every head of the
 // token and the token's FP32 weight-gradient partial for Q and for K.
+template <bool Gen>
 __global__ void mot_qk_norm_rope_bwd_rows_kernel(
     const __nv_bfloat16* __restrict__ grad_query,
     const __nv_bfloat16* __restrict__ grad_key,
@@ -203,7 +216,7 @@ __global__ void mot_qk_norm_rope_bwd_rows_kernel(
           __fsub_rn(__fmul_rn(g.hi0, c0), __fmul_rn(g.lo0, s0)),
           __fsub_rn(__fmul_rn(g.hi1, c1), __fmul_rn(g.lo1, s1))};
       const float rstd = row_rstd(x, eps);
-      const RowValues n = normalized(x, rstd);
+      const RowValues n = normalized<Gen>(x, rstd);
       acc = {__fadd_rn(acc.lo0, __fmul_rn(gy.lo0, n.lo0)),
              __fadd_rn(acc.lo1, __fmul_rn(gy.lo1, n.lo1)),
              __fadd_rn(acc.hi0, __fmul_rn(gy.hi0, n.hi0)),
@@ -306,7 +319,8 @@ void check_inputs(const torch::Tensor& query,
 
 }  // namespace
 
-std::vector<torch::Tensor> mot_qk_norm_rope_forward(
+template <bool Gen>
+std::vector<torch::Tensor> mot_qk_norm_rope_forward_impl(
     torch::Tensor query,
     torch::Tensor key,
     torch::Tensor q_weight,
@@ -329,7 +343,7 @@ std::vector<torch::Tensor> mot_qk_norm_rope_forward(
   const int64_t blocks = (rows + kRowsPerBlock - 1) / kRowsPerBlock;
   TORCH_CHECK(blocks <= INT32_MAX, "mot_qk_norm_rope: too many rows");
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  mot_qk_norm_rope_fwd_kernel<<<static_cast<unsigned>(blocks), kRowsPerBlock * kWarp, 0, stream>>>(
+  mot_qk_norm_rope_fwd_kernel<Gen><<<static_cast<unsigned>(blocks), kRowsPerBlock * kWarp, 0, stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(query.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(key.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(q_weight.data_ptr<at::BFloat16>()),
@@ -345,7 +359,8 @@ std::vector<torch::Tensor> mot_qk_norm_rope_forward(
 }
 
 // Returns dquery, dkey (bf16) and dw [2, 2, 128] FP32 (tensor Q/K, route und/gen).
-std::vector<torch::Tensor> mot_qk_norm_rope_backward(
+template <bool Gen>
+std::vector<torch::Tensor> mot_qk_norm_rope_backward_impl(
     torch::Tensor grad_query,
     torch::Tensor grad_key,
     torch::Tensor query,
@@ -384,7 +399,7 @@ std::vector<torch::Tensor> mot_qk_norm_rope_backward(
   auto chunk_out = torch::empty({2, chunks, 2, kHeadDim}, f32);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-  mot_qk_norm_rope_bwd_rows_kernel<<<static_cast<unsigned>(tokens), kRowsPerBlock * kWarp, 0,
+  mot_qk_norm_rope_bwd_rows_kernel<Gen><<<static_cast<unsigned>(tokens), kRowsPerBlock * kWarp, 0,
                                      stream>>>(
       reinterpret_cast<const __nv_bfloat16*>(grad_query.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(grad_key.data_ptr<at::BFloat16>()),
@@ -411,4 +426,56 @@ std::vector<torch::Tensor> mot_qk_norm_rope_backward(
       chunk_out.data_ptr<float>(), dw.data_ptr<float>(), chunks);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {dquery, dkey, dw};
+}
+
+std::vector<torch::Tensor> mot_qk_norm_rope_forward(
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor route,
+    torch::Tensor cos_table,
+    torch::Tensor sin_table,
+    double eps) {
+  return mot_qk_norm_rope_forward_impl<false>(query, key, q_weight, k_weight, route, cos_table, sin_table, eps);
+}
+
+std::vector<torch::Tensor> mot_qk_norm_rope_forward_gen(
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor route,
+    torch::Tensor cos_table,
+    torch::Tensor sin_table,
+    double eps) {
+  return mot_qk_norm_rope_forward_impl<true>(query, key, q_weight, k_weight, route, cos_table, sin_table, eps);
+}
+
+std::vector<torch::Tensor> mot_qk_norm_rope_backward(
+    torch::Tensor grad_query,
+    torch::Tensor grad_key,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor route,
+    torch::Tensor cos_table,
+    torch::Tensor sin_table,
+    double eps) {
+  return mot_qk_norm_rope_backward_impl<false>(grad_query, grad_key, query, key, q_weight, k_weight, route, cos_table, sin_table, eps);
+}
+
+std::vector<torch::Tensor> mot_qk_norm_rope_backward_gen(
+    torch::Tensor grad_query,
+    torch::Tensor grad_key,
+    torch::Tensor query,
+    torch::Tensor key,
+    torch::Tensor q_weight,
+    torch::Tensor k_weight,
+    torch::Tensor route,
+    torch::Tensor cos_table,
+    torch::Tensor sin_table,
+    double eps) {
+  return mot_qk_norm_rope_backward_impl<true>(grad_query, grad_key, query, key, q_weight, k_weight, route, cos_table, sin_table, eps);
 }

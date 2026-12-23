@@ -27,13 +27,13 @@ from rl_engine.reference.rope.mot_qk_norm_rope import (
 _CONTRACT = load_contract()
 
 
-def _cuda_op():
+def _cuda_op(profile="und"):
     if not torch.cuda.is_available() or torch.version.hip is not None:
         pytest.skip("requires an NVIDIA CUDA device")
     from rl_engine.backends.cuda.rope import mot_qk_norm_rope as backend
 
     try:
-        return backend.MotQkNormRopeCudaOp()
+        return backend.MotQkNormRopeCudaOp(profile=profile)
     except RuntimeError as error:
         pytest.skip(str(error))
 
@@ -361,7 +361,7 @@ def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch
     q1 = query.clone().requires_grad_(True)
     k1 = key.clone().requires_grad_(True)
     oq, ok = backend._MotQkNormRopeFunction.apply(
-        q1, k1, *weights, route, cos, sin, backend.BAGEL_RMS_EPS
+        q1, k1, *weights, route, cos, sin, backend.BAGEL_RMS_EPS, "und"
     )
     (dq,) = torch.autograd.grad(oq.sum(), (q1,), create_graph=True)
     assert not dq.requires_grad
@@ -372,7 +372,7 @@ def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch
     q2 = query.clone().requires_grad_(True)
     k2 = key.clone().requires_grad_(False)
     oq, ok = backend._MotQkNormRopeFunction.apply(
-        q2, k2, *weights, route, cos, sin, backend.BAGEL_RMS_EPS
+        q2, k2, *weights, route, cos, sin, backend.BAGEL_RMS_EPS, "und"
     )
     ok.sum().backward()
     assert calls["bwd"] == 0
@@ -391,7 +391,7 @@ def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch
     uk3 = k_packed[0].detach()
     gk3 = k_packed[1].detach().requires_grad_(True)
     oq, ok = backend._MotQkNormRopeFunction.apply(
-        q3, k3, uq3, gq3, uk3, gk3, route, cos, sin, backend.BAGEL_RMS_EPS
+        q3, k3, uq3, gq3, uk3, gk3, route, cos, sin, backend.BAGEL_RMS_EPS, "und"
     )
     assert calls["fwd_qw_ptrs"] == [q_packed.data_ptr()]
     (oq.sum() + ok.sum()).backward()
@@ -405,7 +405,7 @@ def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch
     k_lora = key.clone().requires_grad_(True)
     w_frozen = [w.detach().clone().requires_grad_(False) for w in weights]
     oq, ok = backend._MotQkNormRopeFunction.apply(
-        q_lora, k_lora, *w_frozen, route, cos, sin, backend.BAGEL_RMS_EPS
+        q_lora, k_lora, *w_frozen, route, cos, sin, backend.BAGEL_RMS_EPS, "und"
     )
     (oq.sum() + ok.sum()).backward()
     assert q_lora.grad is not None and k_lora.grad is not None
@@ -416,7 +416,7 @@ def test_autograd_once_differentiable_needs_input_grad_and_zero_copy(monkeypatch
     k4 = key.clone().requires_grad_(True)
     w4 = [w.clone().requires_grad_(True) for w in weights]
     oq, _ = backend._MotQkNormRopeFunction.apply(
-        q4, k4, *w4, route, cos, sin, backend.BAGEL_RMS_EPS
+        q4, k4, *w4, route, cos, sin, backend.BAGEL_RMS_EPS, "und"
     )
     oq.sum().backward()
     assert q4.grad is not None and w4[0].grad is not None and w4[1].grad is not None
@@ -695,3 +695,71 @@ def test_missing_extension_symbol_fails_closed(monkeypatch):
     monkeypatch.setattr(backend, "_EXT_AVAILABLE", True)
     with pytest.raises(RuntimeError, match="not compiled"):
         backend.MotQkNormRopeCudaOp()
+
+
+def test_gen_profile_reference_and_cast_boundaries_cpu():
+    query, key, weights, positions, und, gen = _cpu_case()
+    cos, sin = bagel_rope_tables(positions, 1e6)
+    reference = MotQkNormRopeReferenceOp(profile="gen")
+    old = NativeMotQkNormRopeOp()(query, key, *weights, positions, und, gen)
+    actual = NativeMotQkNormRopeOp(profile="gen")(query, key, *weights, positions, und, gen)
+    expected = reference(query, key, *weights, positions, und, gen, cos=cos, sin=sin)
+    tolerance = _tolerance("forward_accuracy", "elementwise")
+    for current, legacy, gold in zip(actual, old, expected, strict=True):
+        assert current.dtype == torch.bfloat16
+        torch.testing.assert_close(current.double(), gold, **tolerance)
+        # A call-wide profile also changes text rows, not only the generation expert.
+        assert not torch.equal(current[und], legacy[und])
+        assert not torch.equal(current[gen], legacy[gen])
+
+    # Independent explicit BAGEL inference expression for both routed Q/K tensors.
+    c = torch.cat((cos, cos), dim=-1).unsqueeze(1)
+    sn = torch.cat((sin, sin), dim=-1).unsqueeze(1)
+    for x, u, g, output in (
+        (query, weights[0], weights[1], actual[0]),
+        (key, weights[2], weights[3], actual[1]),
+    ):
+        y = x.float()
+        y = y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6)
+        y[und] = y[und] * u
+        y[gen] = y[gen] * g
+        low, high = y.chunk(2, dim=-1)
+        oracle = (y * c + torch.cat((-high, low), dim=-1) * sn).bfloat16()
+        assert torch.equal(oracle, output)
+
+
+def test_profile_ids_and_invalid_profile():
+    from rl_engine.contracts.operators.mot_qk_norm_rope import GEN_PROFILE_ID, PROFILE_ID
+
+    assert MotQkNormRopeReferenceOp().profile_id == PROFILE_ID
+    assert MotQkNormRopeReferenceOp(profile="gen").profile_id == GEN_PROFILE_ID
+    with pytest.raises(ValueError, match="profile"):
+        MotQkNormRopeReferenceOp(profile="other")
+
+
+@pytest.mark.parametrize("profile", ["und", "gen"])
+def test_two_profiles_cuda_forward_backward(profile):
+    op = _cuda_op(profile)
+    query, key, weights, positions, und, gen = _cpu_case()
+    query, key = query.cuda(), key.cuda()
+    weights = [w.cuda() for w in weights]
+    positions, und, gen = [x.cuda() for x in (positions, und, gen)]
+    grads = _bf16_grads(query, key)
+    actual = _run(op, query, key, weights, positions, und, gen, grads)
+    reference = MotQkNormRopeReferenceOp(profile=profile)
+    expected = _run(
+        reference,
+        query.double(),
+        key.double(),
+        [w.double() for w in weights],
+        positions,
+        und,
+        gen,
+        tuple(g.double() for g in grads),
+    )
+    for idx, (value, gold) in enumerate(zip(actual, expected, strict=True)):
+        judgment = "forward_accuracy" if idx < 2 else "gradient_accuracy"
+        op_class = "elementwise" if idx < 4 else "reduction"
+        torch.testing.assert_close(value.double(), gold, **_tolerance(judgment, op_class))
+    repeated = _run(op, query, key, weights, positions, und, gen, grads)
+    assert all(torch.equal(a, b) for a, b in zip(actual, repeated, strict=True))

@@ -22,6 +22,7 @@ from rl_engine.contracts.operators.mot_qk_norm_rope import (
     BAGEL_ROPE_THETA,
     HEAD_DIM,
     bagel_rope_tables,
+    mot_qk_norm_rope_profile_id,
     validate_mot_qk_norm_rope,
     validate_mot_qk_norm_rope_tables,
 )
@@ -43,8 +44,10 @@ class MotQkNormRopeReferenceOp:
 
     op_class = "elementwise"
 
-    def __init__(self, *, declared_casts: bool = True) -> None:
+    def __init__(self, *, declared_casts: bool = True, profile: str = "und") -> None:
         self.declared_casts = declared_casts
+        self.profile_id = mot_qk_norm_rope_profile_id(profile)
+        self.profile = profile
 
     def __call__(
         self,
@@ -79,14 +82,21 @@ class MotQkNormRopeReferenceOp:
             allowed_dtypes=allowed_dtypes,
         )
         cast = _round_bf16 if self.declared_casts else (lambda value: value)
+        intermediate = cast if self.profile == "und" else (lambda value: value)
         half = HEAD_DIM // 2
-        if cos is None and sin is None:
+        if cos is None and sin is None and self.declared_casts and self.profile == "gen":
+            # Use the exact BF16 table contract; only norm/rotation arithmetic is FP64.
+            cos, sin = bagel_rope_tables(routes.positions, theta)
+            cos, sin = cos.double(), sin.double()
+        elif cos is None and sin is None:
             exponent = torch.arange(0, HEAD_DIM, 2, dtype=torch.float64, device=query.device)
             inv_freq = 1.0 / (float(theta) ** (exponent / HEAD_DIM))
             angle = routes.positions.to(torch.float64).unsqueeze(-1) * inv_freq
             cos, sin = angle.cos(), angle.sin()
         else:
             table_dtypes = allowed_dtypes if self.declared_casts else (torch.float64,)
+            if self.declared_casts and self.profile == "gen":
+                table_dtypes = (torch.bfloat16,)
             cos, sin = validate_mot_qk_norm_rope_tables(
                 cos, sin, query.shape[0], query.device, allowed_dtypes=table_dtypes
             )
@@ -104,17 +114,22 @@ class MotQkNormRopeReferenceOp:
         ):
             x = x.to(torch.float64)
             rstd = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + float(eps))
-            normalized = cast(x * rstd)
+            normalized = intermediate(x * rstd)
             weight = torch.where(is_gen, gen_weight.to(torch.float64), und_weight.to(torch.float64))
-            y = cast(weight * normalized)
-            outputs.append(_rotate(y[..., :half], y[..., half:], cos, sin, cast))
+            y = intermediate(weight * normalized)
+            rotated = _rotate(y[..., :half], y[..., half:], cos, sin, intermediate)
+            outputs.append(cast(rotated) if self.profile == "gen" else rotated)
         return outputs[0], outputs[1]
 
 
 class NativeMotQkNormRopeOp:
-    """Eager BF16 baseline that follows BAGEL's PyTorch code line by line."""
+    """Eager baseline that follows BAGEL's selected PyTorch path."""
 
     op_class = "elementwise"
+
+    def __init__(self, *, profile: str = "und") -> None:
+        self.profile_id = mot_qk_norm_rope_profile_id(profile)
+        self.profile = profile
 
     def __call__(
         self,
@@ -158,6 +173,8 @@ class NativeMotQkNormRopeOp:
             (query, und_query_weight, gen_query_weight),
             (key, und_key_weight, gen_key_weight),
         ):
+            if self.profile == "gen":
+                x = x.float()
             out = x.new_zeros(x.shape)
             out[routes.und_indices] = rms_norm(x[routes.und_indices], und_weight)
             out[routes.gen_indices] = rms_norm(x[routes.gen_indices], gen_weight)
@@ -177,7 +194,10 @@ class NativeMotQkNormRopeOp:
             return torch.cat((-x2, x1), dim=-1)
 
         q, k = normalized
-        return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+        return (
+            ((q * cos) + (rotate_half(q) * sin)).to(query.dtype),
+            ((k * cos) + (rotate_half(k) * sin)).to(key.dtype),
+        )
 
 
 __all__ = ["MotQkNormRopeReferenceOp", "NativeMotQkNormRopeOp"]

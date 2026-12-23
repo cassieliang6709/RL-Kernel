@@ -21,6 +21,15 @@ BAGEL_ROPE_THETA = 1_000_000.0
 # Numerical rules are listed in csrc/cuda/rope/mot_qk_norm_rope.cu and
 # docs/operators/mot-qk-norm-rope.md; changing any of them is a new profile id.
 PROFILE_ID = "rlkernel.bagel.mot_qk_norm_rope.bf16_rope.v1"
+GEN_PROFILE_ID = "rlkernel.bagel.mot_qk_norm_rope.gen_fp32.v1"
+
+
+def mot_qk_norm_rope_profile_id(profile: str) -> str:
+    if profile == "und":
+        return PROFILE_ID
+    if profile == "gen":
+        return GEN_PROFILE_ID
+    raise ValueError("profile must be 'und' or 'gen'")
 
 
 @dataclass(frozen=True)
@@ -166,6 +175,8 @@ __all__ = [
     "HEAD_DIM",
     "MotQkNormRopeRoutes",
     "PROFILE_ID",
+    "GEN_PROFILE_ID",
+    "mot_qk_norm_rope_profile_id",
     "bagel_rope_tables",
     "validate_mot_qk_norm_rope",
     "validate_mot_qk_norm_rope_tables",

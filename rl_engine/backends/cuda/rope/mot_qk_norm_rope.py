@@ -20,6 +20,7 @@ from rl_engine.contracts.operators.mot_qk_norm_rope import (
     BAGEL_ROPE_THETA,
     PROFILE_ID,
     bagel_rope_tables,
+    mot_qk_norm_rope_profile_id,
     validate_mot_qk_norm_rope,
     validate_mot_qk_norm_rope_tables,
 )
@@ -27,8 +28,10 @@ from rl_engine.contracts.operators.mot_qk_norm_rope import (
 _SYMBOLS = ("mot_qk_norm_rope_forward", "mot_qk_norm_rope_backward")
 
 
-def _require_extension() -> None:
-    if not _EXT_AVAILABLE or not all(hasattr(_C, name) for name in _SYMBOLS):
+def _require_extension(profile: str = "und") -> None:
+    mot_qk_norm_rope_profile_id(profile)
+    symbols = tuple(name + "_gen" for name in _SYMBOLS) if profile == "gen" else _SYMBOLS
+    if not _EXT_AVAILABLE or not all(hasattr(_C, name) for name in symbols):
         raise RuntimeError(
             "mot_qk_norm_rope CUDA kernels are not compiled into rl_engine._C; rebuild the "
             "CUDA extension without KERNEL_ALIGN_USE_FAST_MATH"
@@ -67,6 +70,7 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         cos: Tensor,
         sin: Tensor,
         eps: float,
+        profile: str,
     ) -> tuple[Tensor, Tensor]:
         ctx.set_materialize_grads(False)
         query = query.contiguous()
@@ -75,9 +79,9 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         sin = sin.contiguous()
         q_weight = _as_stacked_weight(und_query_weight, gen_query_weight)
         k_weight = _as_stacked_weight(und_key_weight, gen_key_weight)
-        out_query, out_key = _C.mot_qk_norm_rope_forward(
-            query, key, q_weight, k_weight, route, cos, sin, float(eps)
-        )
+        ctx.profile = profile
+        forward = _C.mot_qk_norm_rope_forward_gen if profile == "gen" else _C.mot_qk_norm_rope_forward
+        out_query, out_key = forward(query, key, q_weight, k_weight, route, cos, sin, float(eps))
         ctx.save_for_backward(query, key, q_weight, k_weight, route, cos, sin)
         ctx.eps = float(eps)
         return out_query, out_key
@@ -89,7 +93,7 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         active_q = grad_query is not None and (needs_q or needs_uq or needs_gq)
         active_k = grad_key is not None and (needs_k or needs_uk or needs_gk)
         if not active_q and not active_k:
-            return (None,) * 10
+            return (None,) * 11
 
         query, key, q_weight, k_weight, route, cos, sin = ctx.saved_tensors
         grad_query_bf16 = (
@@ -100,7 +104,12 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         grad_key_bf16 = (
             torch.zeros_like(key) if grad_key is None else grad_key.to(torch.bfloat16).contiguous()
         )
-        dquery, dkey, dw = _C.mot_qk_norm_rope_backward(
+        backward = (
+            _C.mot_qk_norm_rope_backward_gen
+            if ctx.profile == "gen"
+            else _C.mot_qk_norm_rope_backward
+        )
+        dquery, dkey, dw = backward(
             grad_query_bf16,
             grad_key_bf16,
             query,
@@ -127,6 +136,7 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -138,8 +148,10 @@ class MotQkNormRopeCudaOp:
     op_class = "elementwise"
     fallback = False
 
-    def __init__(self) -> None:
-        _require_extension()
+    def __init__(self, *, profile: str = "und") -> None:
+        self.profile_id = mot_qk_norm_rope_profile_id(profile)
+        self.profile = profile
+        _require_extension(profile)
 
     def __call__(
         self,
@@ -172,6 +184,7 @@ class MotQkNormRopeCudaOp:
             theta=theta,
             cos=cos,
             sin=sin,
+            profile=self.profile,
         )
 
 
@@ -190,6 +203,7 @@ def mot_qk_norm_rope(
     theta: float = BAGEL_ROPE_THETA,
     cos: Tensor | None = None,
     sin: Tensor | None = None,
+    profile: str = "und",
 ) -> tuple[Tensor, Tensor]:
     """Apply routed Q/K RMSNorm then RoPE; returns BF16 ``(query, key)``.
 
@@ -197,13 +211,15 @@ def mot_qk_norm_rope(
     the gen weights; together they must partition ``[0, T)``. Pass an empty
     ``gen_indices`` for BAGEL's und mode. ``positions`` is one id per row; the
     caller gives every latent row of an image the same id.
+    The profile is call-wide, not route-specific: 'und' follows train/prefill,
+    'gen' follows upstream generation for both text and latent rows.
 
     Callers running across layers can pass precomputed BF16 ``cos`` and ``sin``
     tables (shape ``[T, 64]``, from ``bagel_rope_tables``) to avoid rebuilding
     them per call, and can pass adjacent rows of a contiguous ``[2, 128]``
     buffer for ``(und_*_weight, gen_*_weight)`` to avoid per-call stacking.
     """
-    _require_extension()
+    _require_extension(profile)
     if query.device.type != "cuda":
         raise RuntimeError(f"mot_qk_norm_rope requires CUDA tensors, got {query.device}")
     if torch.version.hip is not None:
@@ -236,6 +252,7 @@ def mot_qk_norm_rope(
         cos,
         sin,
         eps,
+        profile,
     )
 
 

@@ -304,7 +304,29 @@ def mot_qk_norm_rope_forward(
     sin_table: torch.Tensor,
     eps: float,
 ) -> list[torch.Tensor]: ...
+def mot_qk_norm_rope_forward_gen(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    route: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    eps: float,
+) -> list[torch.Tensor]: ...
 def mot_qk_norm_rope_backward(
+    grad_query: torch.Tensor,
+    grad_key: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    route: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    eps: float,
+) -> list[torch.Tensor]: ...
+def mot_qk_norm_rope_backward_gen(
     grad_query: torch.Tensor,
     grad_key: torch.Tensor,
     query: torch.Tensor,

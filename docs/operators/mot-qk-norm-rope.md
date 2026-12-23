@@ -193,3 +193,35 @@ NVIDIA GPU and the compiled extension.
 - BAGEL's `freeze_und` detach is left to the caller.
 - `bagel_arch_fingerprint` has not landed, so the profile is declared in
   `rl_engine/contracts/operators/mot_qk_norm_rope.py` for now.
+
+## Generation profile (follow-up)
+
+Select `profile="gen"` on `mot_qk_norm_rope` or construct
+`MotQkNormRopeCudaOp(profile="gen")`. The default remains `profile="und"`
+(training and understanding prefill); route indices still choose the weight bank.
+The gen profile applies to every row in that call, including text.
+
+Profile ID: `rlkernel.bagel.mot_qk_norm_rope.gen_fp32.v1`.
+
+| Stage | und/train (unchanged) | gen |
+| --- | --- | --- |
+| sum-of-squares and rstd | fixed FP32 tree | same |
+| normalized Q/K | cast BF16 | retain FP32 |
+| weighted Q/K | cast BF16 | retain FP32 |
+| cos/sin inputs | BF16 | same BF16 |
+| rotation products | cast BF16 | retain FP32 |
+| output | BF16 | BF16, one cast on store |
+
+This follows BAGEL `PackedAttentionMoT.forward_inference(mode="gen")` in
+[`modeling/bagel/qwen2_navit.py`](https://github.com/ByteDance-Seed/Bagel/blob/main/modeling/bagel/qwen2_navit.py#L510-L556).
+It is distinct from the vLLM-Omni boundary, which casts Q/K before RoPE, and
+from a hypothetical FP32 table profile. The same CUDA kernel templates use
+compile-time rounding choices; the previous native entry points remain und.
+Backward uses the existing straight-through contract and fixed FP32 reductions.
+Its weight gradient uses the unrounded normalized value in gen mode.
+
+The gen FP64 reference uses the actual BF16 tables (or builds them using the
+BAGEL table contract) and casts only its final output. `declared_casts=False`
+remains the uncast mathematical diagnostic, not a strict-profile oracle.
+CUDA and CPU tests for this follow-up must be run before reporting hardware
+accuracy or performance; no prior und/train benchmark is evidence for gen.
