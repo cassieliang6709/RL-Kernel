@@ -39,6 +39,14 @@ def _require_extension(profile: str = "und") -> None:
         )
 
 
+def _aligned_bf16(tensor: Tensor) -> Tensor:
+    """Contiguous with a 4-byte aligned data pointer for packed BF16 loads."""
+    tensor = tensor.contiguous()
+    if tensor.device.type != "meta" and not is_fake(tensor) and tensor.data_ptr() % 4:
+        tensor = tensor.clone()
+    return tensor
+
+
 def _as_stacked_weight(und: Tensor, gen: Tensor) -> Tensor:
     """Return a contiguous [2, D] tensor without copying when und/gen are adjacent rows."""
     if und.device.type == "meta" or gen.device.type == "meta" or is_fake(und) or is_fake(gen):
@@ -48,6 +56,7 @@ def _as_stacked_weight(und: Tensor, gen: Tensor) -> Tensor:
         storage_ptr != 0
         and und.dtype == gen.dtype
         and und.device == gen.device
+        and und.storage_offset() % 2 == 0
         and und.is_contiguous()
         and gen.is_contiguous()
         and storage_ptr == gen.untyped_storage().data_ptr()
@@ -74,10 +83,10 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         profile: str,
     ) -> tuple[Tensor, Tensor]:
         ctx.set_materialize_grads(False)
-        query = query.contiguous()
-        key = key.contiguous()
-        cos = cos.contiguous()
-        sin = sin.contiguous()
+        query = _aligned_bf16(query)
+        key = _aligned_bf16(key)
+        cos = _aligned_bf16(cos)
+        sin = _aligned_bf16(sin)
         q_weight = _as_stacked_weight(und_query_weight, gen_query_weight)
         k_weight = _as_stacked_weight(und_key_weight, gen_key_weight)
         ctx.profile = profile
@@ -100,10 +109,10 @@ class _MotQkNormRopeFunction(torch.autograd.Function):
         grad_query_bf16 = (
             torch.zeros_like(query)
             if grad_query is None
-            else grad_query.to(torch.bfloat16).contiguous()
+            else _aligned_bf16(grad_query.to(torch.bfloat16))
         )
         grad_key_bf16 = (
-            torch.zeros_like(key) if grad_key is None else grad_key.to(torch.bfloat16).contiguous()
+            torch.zeros_like(key) if grad_key is None else _aligned_bf16(grad_key.to(torch.bfloat16))
         )
         backward = (
             _C.mot_qk_norm_rope_backward_gen

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import pytest
@@ -28,13 +29,18 @@ _CONTRACT = load_contract()
 
 
 def _cuda_op(profile="und"):
+    require_ext = os.environ.get("RL_KERNEL_REQUIRE_EXT") == "1"
     if not torch.cuda.is_available() or torch.version.hip is not None:
+        if require_ext:
+            pytest.fail("RL_KERNEL_REQUIRE_EXT=1 requires an NVIDIA CUDA device")
         pytest.skip("requires an NVIDIA CUDA device")
     from rl_engine.backends.cuda.rope import mot_qk_norm_rope as backend
 
     try:
         return backend.MotQkNormRopeCudaOp(profile=profile)
     except RuntimeError as error:
+        if require_ext:
+            pytest.fail(f"required CUDA profile {profile}: {error}")
         pytest.skip(str(error))
 
 
@@ -765,3 +771,99 @@ def test_two_profiles_cuda_forward_backward(profile):
         torch.testing.assert_close(value.double(), gold, **_tolerance(judgment, op_class))
     repeated = _run(op, query, key, weights, positions, und, gen, grads)
     assert all(torch.equal(a, b) for a, b in zip(actual, repeated, strict=True))
+
+
+@pytest.mark.parametrize("profile, expected", [("und", 0.64453125), ("gen", 0.640625)])
+def test_cuda_norm_profile_exact_witness(profile, expected):
+    op = _cuda_op(profile)
+    x = torch.tensor([1.0, 2.0], device="cuda", dtype=torch.bfloat16)
+    query = x.repeat(2, 1, HEAD_DIM // 2)
+    key = query.clone()
+    weights = [
+        torch.full((HEAD_DIM,), 1.015625, device="cuda", dtype=torch.bfloat16)
+        for _ in range(4)
+    ]
+    positions = torch.zeros(2, device="cuda", dtype=torch.int64)
+    und = torch.tensor([0], device="cuda")
+    gen = torch.tensor([1], device="cuda")
+    cos = torch.ones(2, HEAD_DIM // 2, device="cuda", dtype=torch.bfloat16)
+    sin = torch.zeros_like(cos)
+    grad = torch.zeros_like(query)
+    grad[..., 0] = 1.015625
+
+    def run(selected):
+        inputs = [t.clone().requires_grad_(True) for t in (query, key, *weights)]
+        q, k = selected(*inputs, positions, und, gen, cos=cos, sin=sin)
+        derivatives = torch.autograd.grad((q, k), inputs, (grad, grad))
+        return q, k, derivatives
+
+    q, k, derivatives = run(op)
+    gold_q, gold_k, gold_derivatives = run(MotQkNormRopeReferenceOp(profile=profile))
+    for actual, gold in ((q, gold_q), (k, gold_k)):
+        assert torch.equal(actual[..., 0], gold[..., 0].bfloat16())
+        assert (actual[..., 0] == expected).all()
+    for actual, gold in zip(derivatives[2:], gold_derivatives[2:], strict=True):
+        assert actual[0] == expected
+        assert actual[0] == gold[0].bfloat16()
+
+
+@pytest.mark.parametrize("profile, expected", [("und", 0.00390625), ("gen", 0.005523681640625)])
+def test_cuda_rope_profile_exact_witness(profile, expected):
+    op = _cuda_op(profile)
+    query = torch.ones((2, 1, HEAD_DIM), device="cuda", dtype=torch.bfloat16)
+    key = query.clone()
+    weight = torch.ones(HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    weight[: HEAD_DIM // 2] = 1.0078125
+    positions = torch.zeros(2, device="cuda", dtype=torch.int64)
+    und = torch.tensor([0], device="cuda")
+    gen = torch.tensor([1], device="cuda")
+    cos = torch.full((2, HEAD_DIM // 2), 0.70703125, device="cuda", dtype=torch.bfloat16)
+    sin = cos.clone()
+    kwargs = {"cos": cos, "sin": sin, "eps": 2**-30}
+    args = (query, key, weight, weight, weight, weight, positions, und, gen)
+    output = op(*args, **kwargs)
+    gold = MotQkNormRopeReferenceOp(profile=profile)(*args, **kwargs)
+    for actual, ref in zip(output, gold, strict=True):
+        assert torch.equal(actual, ref.bfloat16())
+        assert (actual[..., 0] == expected).all()
+
+
+@pytest.mark.parametrize("profile", ["und", "gen"])
+def test_odd_offset_bf16_views_are_aligned_before_cuda_launch(profile):
+    from rl_engine.backends.cuda.rope import mot_qk_norm_rope as backend
+
+    op = _cuda_op(profile)
+    query, key, weights, positions, und, gen = _cpu_case()
+    query, key = query.cuda(), key.cuda()
+    weights = [w.cuda() for w in weights]
+    positions, und, gen = [x.cuda() for x in (positions, und, gen)]
+    cos, sin = bagel_rope_tables(positions, 1e6)
+
+    def odd_view(t):
+        storage = torch.empty(t.numel() + 1, device=t.device, dtype=t.dtype)
+        view = storage[1:].view(t.shape)
+        view.copy_(t)
+        assert view.is_contiguous() and view.data_ptr() % 4 == 2
+        return view
+
+    q, k = odd_view(query).requires_grad_(), odd_view(key).requires_grad_()
+    packed = [odd_view(torch.stack(weights[i : i + 2])) for i in (0, 2)]
+    w = [row.detach().requires_grad_() for pair in packed for row in pair]
+    co, si = odd_view(cos), odd_view(sin)
+    grads = tuple(odd_view(g) for g in _bf16_grads(query, key))
+    out = op(q, k, *w, positions, und, gen, cos=co, sin=si)
+    got = (*out, *torch.autograd.grad(out, (q, k, *w), grads))
+    want = _run(op, query, key, weights, positions, und, gen, grads)
+    # The public wrapper's safe copies keep all results identical.
+    for a, expected in zip(got, want, strict=True):
+        assert torch.equal(a, expected)
+
+    route = torch.zeros(q.shape[0], device="cuda", dtype=torch.uint8)
+    route[gen] = 1
+    native = (
+        backend._C.mot_qk_norm_rope_forward_gen
+        if profile == "gen"
+        else backend._C.mot_qk_norm_rope_forward
+    )
+    with pytest.raises(RuntimeError, match="4-byte aligned"):
+        native(q, key, torch.stack(weights[:2]), torch.stack(weights[2:]), route, cos, sin, 1e-6)

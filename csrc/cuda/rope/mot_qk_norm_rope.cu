@@ -40,6 +40,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
+#include <cstdint>
 
 namespace {
 
@@ -304,6 +305,8 @@ void check_inputs(const torch::Tensor& query,
   }
   for (const auto* t : {&query, &key, &q_weight, &k_weight, &cos_table, &sin_table}) {
     TORCH_CHECK(t->scalar_type() == torch::kBFloat16, "mot_qk_norm_rope: expected bfloat16");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(t->data_ptr()) % 4 == 0,
+                "mot_qk_norm_rope: BF16 packed loads require 4-byte aligned tensors");
   }
   TORCH_CHECK(route.scalar_type() == torch::kUInt8, "mot_qk_norm_rope: route must be uint8");
   TORCH_CHECK(query.dim() == 3 && key.dim() == 3, "query/key must be [T, H, 128]");
@@ -379,6 +382,9 @@ std::vector<torch::Tensor> mot_qk_norm_rope_backward_impl(
   TORCH_CHECK(grad_query.scalar_type() == torch::kBFloat16 &&
                   grad_key.scalar_type() == torch::kBFloat16,
               "mot_qk_norm_rope: gradients must be bfloat16");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(grad_query.data_ptr()) % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(grad_key.data_ptr()) % 4 == 0,
+              "mot_qk_norm_rope: BF16 packed loads require 4-byte aligned gradients");
   TORCH_CHECK(grad_query.device() == query.device() && grad_key.device() == query.device(),
               "mot_qk_norm_rope: gradients must be on the input device");
   const c10::cuda::CUDAGuard device_guard(query.device());
