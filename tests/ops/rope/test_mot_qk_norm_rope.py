@@ -529,10 +529,11 @@ _ORDERS = {
 }
 
 
+@pytest.mark.parametrize("profile", ["und", "gen"])
 @pytest.mark.parametrize("layout", list(_ORDERS))
-def test_batch_and_packing_invariance(layout):
+def test_batch_and_packing_invariance(layout, profile):
     """Same request bytes under request count, pack position and padding."""
-    op = _cuda_op()
+    op = _cuda_op(profile)
     weights = _weights("cuda")
     canonical_order, transformed_order = _ORDERS[layout]
     canonical = _pack(REQUESTS, canonical_order, "cuda")
@@ -559,9 +560,10 @@ def test_batch_and_packing_invariance(layout):
             assert torch.equal(a[c0:c1], b[t0:t1]), (layout, index)
 
 
-def test_modality_mix_invariance():
+@pytest.mark.parametrize("profile", ["und", "gen"])
+def test_modality_mix_invariance(profile):
     """Rows of one modality keep their bytes while the other modality's row count varies."""
-    op = _cuda_op()
+    op = _cuda_op(profile)
     weights = _weights("cuda")
 
     # Appending a second image adds gen rows after the first 58 rows.

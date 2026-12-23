@@ -3,8 +3,9 @@
 
 """CUDA BAGEL routed per-head Q/K RMSNorm + NeoX RoPE (strict BF16-RoPE profile).
 
-The kernel (``csrc/cuda/rope/mot_qk_norm_rope.cu``) is architecture-neutral and
-is validated on SM89. It fails closed: no fallback to eager PyTorch.
+The kernel (``csrc/cuda/rope/mot_qk_norm_rope.cu``) is architecture-neutral.
+The und instantiation was validated on SM89; gen requires hardware validation.
+It fails closed: no fallback to eager PyTorch.
 """
 
 from __future__ import annotations

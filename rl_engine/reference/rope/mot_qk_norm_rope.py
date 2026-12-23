@@ -4,12 +4,13 @@
 """References for BAGEL's routed per-head Q/K RMSNorm followed by NeoX RoPE.
 
 ``MotQkNormRopeReferenceOp`` is the independent FP64 gold. It computes every
-step in FP64 from its own FP64 cos/sin table. With ``declared_casts=True``
+step in FP64, from its own FP64 cos/sin table for und or actual BF16 tables
+for gen. With ``declared_casts=True``
 (the default) it rounds to BF16 at exactly the cast boundaries the strict
 profile declares, using a straight-through rounding so gradients stay FP64.
 
-``NativeMotQkNormRopeOp`` is the eager BF16 baseline: the BAGEL
-``PackedAttentionMoT.forward_train`` code path, written out in PyTorch.
+``NativeMotQkNormRopeOp`` is the eager baseline: BAGEL train/prefill or gen
+inference depending on the selected call-wide profile.
 """
 
 from __future__ import annotations

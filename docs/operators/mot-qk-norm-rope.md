@@ -93,9 +93,8 @@ Changing any row is a new profile.
 
 **Reference precision (RFC #435, open question 4).** This profile keeps BAGEL's
 BF16 RoPE: the table, the products and the sum are BF16, exactly as in the
-eager model. An FP32-RoPE profile is not defined here. It would change the
-outputs relative to BAGEL, so it needs its own profile id and its own
-reference.
+eager model. The separate gen FP32-RoPE profile is defined below. It follows a different
+BAGEL inference path and has its own profile id and reference.
 
 The FP64 reference rounds to BF16 only at the cast points above and does every
 other step in FP64 from its own FP64 table. Without those casts, FP64 math
@@ -189,7 +188,7 @@ NVIDIA GPU and the compiled extension.
 
 - ROCm is not implemented.
 - Only head_dim 128 and BF16 activations and weights.
-- No FP32-RoPE profile; see open question 4 above.
+- No gen-profile performance or hardware accuracy evidence yet; the above results are und/train only.
 - BAGEL's `freeze_und` detach is left to the caller.
 - `bagel_arch_fingerprint` has not landed, so the profile is declared in
   `rl_engine/contracts/operators/mot_qk_norm_rope.py` for now.
